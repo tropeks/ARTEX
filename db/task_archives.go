@@ -60,6 +60,7 @@ type TaskArchive struct {
 	Warnings                json.RawMessage `json:"warnings"`
 	FormatVersion           int             `json:"format_version"`
 	ArchivePath             string          `json:"-"`
+	Storage                 string          `json:"storage,omitempty"`
 	SHA256                  string          `json:"sha256,omitempty"`
 	OriginalSize            int64           `json:"original_size"`
 	CompressedSize          int64           `json:"compressed_size"`
@@ -160,6 +161,12 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	)
 	if err != nil {
 		return nil, err
+	}
+	if item.ArchivePath != "" {
+		item.Storage = "local"
+		if strings.HasPrefix(item.ArchivePath, "s3://") {
+			item.Storage = "s3"
+		}
 	}
 	if err := json.Unmarshal([]byte(sources), &item.SourceTaskIDs); err != nil {
 		return nil, err
@@ -288,6 +295,12 @@ LIMIT 1`, taskID).Scan(&dependent)
 		}
 		sources = append(sources, id)
 	}
+	// Next closes rows on an error, after which Close returns nil: only Err
+	// reports a failure partway through the result set.
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
@@ -296,10 +309,7 @@ LIMIT 1`, taskID).Scan(&dependent)
 	}
 	remaining := int64(0)
 	if paused && deadline != nil {
-		remaining = int64(time.Until(*deadline).Seconds())
-		if remaining < 0 {
-			remaining = 0
-		}
+		remaining = max(int64(time.Until(*deadline).Seconds()), 0)
 	}
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
@@ -449,7 +459,10 @@ func (d *DB) FailTaskArchiveJob(id int64, activeState string, cause error) error
 	if cause != nil {
 		message = cause.Error()
 	}
-	_, err := d.Exec(`UPDATE task_archives SET state=$2,phase='failed',error=$3 WHERE id=$1`, id, failed, message)
+	// Only a job still in its active state fails. The worker also reports a panic
+	// it recovered after the job committed: a ready archive marked archive_failed
+	// could be neither restored nor deleted.
+	_, err := d.Exec(`UPDATE task_archives SET state=$2,phase='failed',error=$3 WHERE id=$1 AND state=$4`, id, failed, message, activeState)
 	return err
 }
 
@@ -570,6 +583,11 @@ func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Write
 	return d.snapshotTaskArchive(taskID, llmRecords)
 }
 
+// Leases are process-local and must never survive an archive round trip.
+const archiveDreamerState = `SELECT task_id,enabled,revision,cursor_id,
+'' AS lease_token,NULL::timestamptz AS lease_until,next_at,budget_day,passes_today,
+input_tokens,output_tokens,last_error,last_run_at FROM task_dreamer_state WHERE task_id=$1`
+
 func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
@@ -602,6 +620,9 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
 		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
 		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
+		{"task_dreamer_state", archiveDreamerState, []any{taskID}},
+		{"task_dreamer_activity", `SELECT * FROM task_dreamer_activity WHERE task_id=$1 ORDER BY activity_id`, []any{taskID}},
+		{"task_dreamer_batches", `SELECT * FROM task_dreamer_batches WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
@@ -653,6 +674,12 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 			return nil, err
 		}
 		sources = append(sources, id)
+	}
+	// Next closes rows on an error, after which Close returns nil: only Err
+	// reports a failure partway through the result set.
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -746,7 +773,8 @@ FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2`, strconv.Form
 		{"token_profiles", `SELECT COALESCE(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (
 SELECT COALESCE(profile_name,'') profile_name,count(*) calls,1 tasks,
        COALESCE(sum(input_tokens),0) input_tokens,COALESCE(sum(output_tokens),0) output_tokens,
-       COALESCE(sum(cache_read),0) cache_read_tokens,COALESCE(sum(cache_write),0) cache_write_tokens
+       COALESCE(sum(cache_read),0) cache_read_tokens,COALESCE(sum(cache_write),0) cache_write_tokens,
+       ` + freshInputSumSQL + ` fresh_input_tokens
 FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2
 GROUP BY profile_name ORDER BY sum(input_tokens)+sum(output_tokens) DESC) x`, []any{strconv.FormatInt(taskID, 10), expID}},
 		{"token_daily", `SELECT COALESCE(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (

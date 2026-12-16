@@ -98,12 +98,16 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			if strings.TrimSpace(a.Description) == "" {
 				return actool.Errorf("description is required"), nil
 			}
-			path := filepath.Join(s.skillDir, a.Name)
-			if _, err := os.Stat(path); err == nil {
+			dirCP, err := resolveSkillDir(s.skillDir, a.Name)
+			if err != nil {
+				return actool.Errorf("invalid skill path"), nil
+			}
+			if dirCP.exists {
 				return actool.Errorf("skill already exists: " + a.Name), nil
 			}
+			path := filepath.Join(s.skillDir, a.Name)
 			if err := os.MkdirAll(path, 0o755); err != nil {
-				return actool.Errorf(err.Error()), nil
+				return actool.Errorf(safeFSErr(err)), nil
 			}
 			var b strings.Builder
 			b.WriteString("---\n")
@@ -117,7 +121,7 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 			}
 			if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(b.String()), 0o644); err != nil {
 				_ = os.RemoveAll(path)
-				return actool.Errorf(err.Error()), nil
+				return actool.Errorf(safeFSErr(err)), nil
 			}
 			return actool.Text("skill created: " + a.Name), nil
 		})
@@ -137,10 +141,6 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name"), nil
 			}
-			skillPath := filepath.Join(s.skillDir, a.Name)
-			if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-				return actool.Errorf("skill does not exist: " + a.Name), nil
-			}
 			rel := strings.TrimSpace(a.File)
 			if rel == "" {
 				rel = "SKILL.md"
@@ -149,12 +149,21 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			if msg != "" {
 				return actool.Errorf("illegal path: " + msg), nil
 			}
-			full := filepath.Join(skillPath, clean)
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				return actool.Errorf(err.Error()), nil
+			skillExists, cp, err := resolveSkillFile(s.skillDir, a.Name, clean)
+			if err != nil {
+				return actool.Errorf("illegal path: invalid path"), nil
 			}
-			if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
-				return actool.Errorf(err.Error()), nil
+			if !skillExists {
+				return actool.Errorf("skill does not exist: " + a.Name), nil
+			}
+			if cp.realPath == cp.realRoot {
+				return actool.Errorf("illegal path: invalid path"), nil
+			}
+			if err := os.MkdirAll(filepath.Dir(cp.realPath), 0o755); err != nil {
+				return actool.Errorf(safeFSErr(err)), nil
+			}
+			if err := os.WriteFile(cp.realPath, []byte(a.Content), 0o644); err != nil {
+				return actool.Errorf(safeFSErr(err)), nil
 			}
 			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
 		})
@@ -198,7 +207,7 @@ func toDBTool(a customToolToolInput) *db.Tool {
 }
 
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
-	return wrTool("create_custom_tool", "[Important] When installing tools the platform does not have, call this tool to put the installed tool into the platform so the platform can call it! Creates a custom tool (shell/command/script/http). shell = a bash environment declaration, needing only key+description+agents, no exec/schema.",
+	return wrTool("create_custom_tool", "Register a new custom tool (shell, command, script, or http) so agents can invoke it. Use kind=shell for a bash-environment tool (requires key, description, and agents only; no exec/schema); kind=http requires a non-empty parameter JSON Schema.",
 		customToolSchema("tool key (starts with a lowercase letter; letters/digits/underscores)"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
@@ -228,7 +237,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
-	return wrTool("update_custom_tool", "Update an existing custom tool (by key).",
+	return wrTool("update_custom_tool", "Replace the configuration of an existing custom tool identified by key. Built-in/system tools cannot be modified; kind=http requires a non-empty parameter JSON Schema, and masked secret placeholders preserve existing stored secrets.",
 		customToolSchema("the key of the custom tool to modify"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
@@ -261,32 +270,41 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 // catalog is cached but the server is unreachable.
 func (s *Server) toolMCPStatus() actool.CoreTool {
 	return wrTool("mcp_status",
-		"Report the health of every configured MCP server: name, transport, enabled, cached tool count, and the outcome of the last connect attempt (time, ok/error). Use this when tools you expect are missing or before relying on a skill-gated server.",
+		"Report the health of every configured MCP server: name, transport, enabled, cached tool count, and the outcome of the last connect attempt (time, ok/unconfigured/error). Use this when tools you expect are missing or before relying on a skill-gated server.",
 		map[string]any{"type": "object", "properties": map[string]any{}},
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			servers, err := s.m.pg.ListMCP()
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			var b strings.Builder
-			fmt.Fprintf(&b, "%d MCP server(s):\n", len(servers))
-			for _, m := range servers {
-				status := "never connected"
-				switch {
-				case m.LastConnectOK != nil && *m.LastConnectOK:
-					status = "connected ok"
-				case m.LastConnectOK != nil && !*m.LastConnectOK:
-					status = "DOWN: " + strings.TrimSpace(coalesceStr(m.LastConnectErr, "connect failed"))
-				}
-				fmt.Fprintf(&b, "- %s [%s, %s, %d cached tools]: %s", m.Name, m.Transport, enabledWord(m.Enabled), len(m.Tools), status)
-				if m.LastConnectAt != nil {
-					fmt.Fprintf(&b, " (last attempt %s)", m.LastConnectAt.UTC().Format(time.RFC3339))
-				}
-				b.WriteByte('\n')
-			}
-			b.WriteString("If a server you need is DOWN, tell the operator in your final report instead of working around it.")
-			return actool.Text(b.String()), nil
+			return actool.Text(formatMCPStatus(servers)), nil
 		})
+}
+
+func formatMCPStatus(servers []*db.MCPServer) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d MCP server(s):\n", len(servers))
+	for _, m := range servers {
+		status := "never connected"
+		switch {
+		case m.LastConnectOK != nil && *m.LastConnectOK:
+			status = "connected ok"
+		case m.LastConnectOK != nil && !*m.LastConnectOK:
+			errMsg := strings.TrimSpace(coalesceStr(m.LastConnectErr, "connect failed"))
+			if isMCPUnconfiguredErr(errMsg) {
+				status = "unconfigured/skipped (" + mcpUnconfiguredProfileMsg + ")"
+			} else {
+				status = "DOWN: " + errMsg
+			}
+		}
+		fmt.Fprintf(&b, "- %s [%s, %s, %d cached tools]: %s", m.Name, m.Transport, enabledWord(m.Enabled), len(m.Tools), status)
+		if m.LastConnectAt != nil {
+			fmt.Fprintf(&b, " (last attempt %s)", m.LastConnectAt.UTC().Format(time.RFC3339))
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("If a server you need is DOWN, tell the operator in your final report instead of working around it.")
+	return b.String()
 }
 
 func coalesceStr(p *string, fallback string) string {
@@ -361,6 +379,9 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport are required"), nil
 			}
+			if sandboxBlocksStdioMCP(a.toDB()) {
+				return actool.Errorf("stdio MCP runtime profiles must be configured by an administrator while ARTEX_SANDBOX=required; use the MCP management page to register the profile name"), nil
+			}
 			id, err := s.m.pg.SaveMCP(a.toDB())
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -370,13 +391,16 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
-	return wrTool("update_mcp", "Update an existing MCP server (by id).",
+	return wrTool("update_mcp", "Replace the configuration of an existing MCP server identified by id. When ARTEX_SANDBOX=required, stdio MCP runtime profiles must be registered by an administrator via the MCP management page.",
 		mcpSchema(true),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			if a.ID == 0 {
 				return actool.Errorf("id is required"), nil
+			}
+			if sandboxBlocksStdioMCP(a.toDB()) {
+				return actool.Errorf("stdio MCP runtime profiles must be configured by an administrator while ARTEX_SANDBOX=required; use the MCP management page to register the profile name"), nil
 			}
 			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
 				return actool.Errorf(err.Error()), nil

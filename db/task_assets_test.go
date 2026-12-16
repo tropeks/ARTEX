@@ -10,7 +10,7 @@ import (
 func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	// Registered FIRST so it runs LAST, after the row cleanups below.
 	t.Cleanup(func() { d.Close() })
@@ -93,7 +93,7 @@ func TestRegisterTaskAssetScopesCreatesAssetsAndPersistsTextScope(t *testing.T) 
 func TestTaskAssetAttachDetachPreservesGlobalAssetAndAnchors(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	// Registered FIRST so it runs LAST, after the row cleanups below.
 	t.Cleanup(func() { d.Close() })
@@ -150,7 +150,7 @@ func TestTaskAssetAttachDetachPreservesGlobalAssetAndAnchors(t *testing.T) {
 func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
-		t.Skipf("postgres unavailable (%v) - skipping", err)
+		SkipPGUnavailable(t, err)
 	}
 	// Registered FIRST so it runs LAST, after the row cleanups below.
 	t.Cleanup(func() { d.Close() })
@@ -168,8 +168,9 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 		cleanupErr(t, "source task", d.DeleteTask(source.ID))
 	})
 
+	intentHost := fmt.Sprintf("intent-%d.example.test", time.Now().UnixNano())
 	assetID, err := d.Assets().UpsertHTTPService(UpsertHTTPServiceReq{
-		URL: fmt.Sprintf("https://intent-%d.example.test", time.Now().UnixNano()), TaskID: source.ID,
+		URL: "https://" + intentHost, TaskID: source.ID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +178,9 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	t.Cleanup(func() {
 		_, err := d.Assets().DeleteByIDs([]int64{assetID})
 		cleanupErr(t, "asset", err)
+		// UpsertHTTPService also creates the parent subdomain and root_domain rows.
+		_, err = d.Exec(`DELETE FROM assets WHERE domain IN ($1, 'example.test')`, intentHost)
+		cleanupErr(t, "parent assets", err)
 	})
 	intentID, err := d.Exploration(source.ExplorationID).AddIntent(map[string]any{"summary": "source worker"}, 5, []int64{assetID}, "planner")
 	if err != nil {
@@ -199,5 +203,71 @@ func TestIntentAssetsIncludesDirectSourceProvenance(t *testing.T) {
 	}
 	if assets[0].Source != "agent" || assets[0].SourceSummary == "" || assets[0].SourceNodeID == nil || *assets[0].SourceNodeID != intentID {
 		t.Fatalf("unexpected intent provenance: %+v", assets[0])
+	}
+}
+
+// The operator's "Add test assets" path must store its scope rows approved.
+// RegisterTaskAssetScopes used to leave ApprovedByOperator unset, so a
+// first-time row landed approved_by_operator=false and the egress-scope builder,
+// which filters on that flag, never saw the operator's target (#1392). A row an
+// agent/auto path had already written must be promoted as well.
+func TestRegisterTaskAssetScopesApprovesOperatorScope(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+
+	task, err := d.CreateTask("operator scope approval", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupErr(t, "task", d.DeleteTask(task.ID)) })
+
+	suffix := time.Now().UnixNano()
+	fresh := fmt.Sprintf("operator-fresh-%d.example.test", suffix)
+	existing := fmt.Sprintf("operator-existing-%d.example.test", suffix)
+
+	// A coverage row from an agent/auto path is unapproved by design.
+	if err := d.Assets().upsertTaskScope(TaskScope{
+		TaskID: task.ID, Kind: "root_domain", Domain: existing, Source: "auto",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.Assets().RegisterTaskAssetScopes(task.ID, []ScopeInput{
+		{Kind: "domain", Value: fresh},
+		{Kind: "domain", Value: existing},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assets, err := d.Assets().QueryByTask(task.ID, "", 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetIDs := make([]int64, 0, len(assets))
+	for _, asset := range assets {
+		assetIDs = append(assetIDs, asset.ID)
+	}
+	t.Cleanup(func() {
+		_, err := d.Assets().DeleteByIDs(assetIDs)
+		cleanupErr(t, "assets", err)
+	})
+
+	for _, domain := range []string{fresh, existing} {
+		var approved bool
+		var source string
+		if err := d.QueryRow(`SELECT approved_by_operator, source FROM task_scope
+			WHERE task_id=$1 AND kind='root_domain' AND domain=$2`, task.ID, domain).
+			Scan(&approved, &source); err != nil {
+			t.Fatalf("%s: %v", domain, err)
+		}
+		if !approved {
+			t.Errorf("%s: approved_by_operator=false, want true", domain)
+		}
+		if source != "manual" {
+			t.Errorf("%s: source=%q, want manual", domain, source)
+		}
 	}
 }

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 
@@ -17,11 +17,14 @@ import (
 // UnlockSkill unlocks a named skill's MCPs — hosts call it to rebuild the unlock set
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
-	FindingGuidance string            // derived from the final permitted tools, including DB overrides
-	Deferred        []string          // all MCP tool names (schema withheld)
-	GlobalNames     []string          // MCP names to list in the system-prompt block
-	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
-	UnlockSkill     func(skillName string)
+	DNSLogGuidance           string            // code-owned global callback policy, independent of skills
+	SSRFVerificationGuidance string            // operator-configured verification destination, independent of skills
+	FindingGuidance          string            // derived from the final permitted tools, including DB overrides
+	SkillIndex               string            // names-only skill index for the system prompt ("" when no skills)
+	Deferred                 []string          // all MCP tool names (schema withheld)
+	GlobalNames              []string          // MCP names to list in the system-prompt block
+	Unlock                   *actool.UnlockSet // shared call-gate; nil when no MCP tools
+	UnlockSkill              func(skillName string)
 }
 
 // ToolAugmentFunc is the ToolAugment hook. If set, it returns the EXTRA tools
@@ -86,11 +89,15 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// Tool RAG (off by default): lexical projection of the bound list; only removes.
 	out = applyToolRAG(ctx, agentKey, out, def.Deferred, bm25Score)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	def.DNSLogGuidance = dnslogGuidance
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
 	return out, def, cleanup
 }
+
+// This policy reaches all roles, even when dnslog is disabled or unbound.
+const dnslogGuidance = "\n\n**DNSLog / OAST policy**: Use the dnslog tool and the operator-configured global platform for callback allocation and polling. Never choose a public callback service or silently fall back to one. If the tool is unavailable, disabled, or fails, report the blocker and continue non-OAST checks; ask the operator to configure DNSLog or bind the tool. Do not invent callback domains or expose service credentials. For scanners, disable automatic OAST registration (Nuclei: -no-interactsh; BBOT: -c interactsh_disable=true); do not launch a separate Interactsh client with its public defaults. Use the allocated domain only within the authorized assessment. A callback is evidence to correlate with the test, not automatic vulnerability confirmation."
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
 // harness runs each tool on its own goroutine, so a panic inside a handler can't
@@ -101,10 +108,18 @@ func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreToo
 
 type guardedTool struct{ actool.CoreTool }
 
+// AcceptsRawInput forwards the wrapped tool's opt-out of the harness schema
+// check, as overriddenTool does: this wrapper is the one the harness sees, and
+// the embedded interface alone would hide the opt-out from its type assertion.
+func (g *guardedTool) AcceptsRawInput() bool {
+	r, ok := g.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && r.AcceptsRawInput()
+}
+
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack())
+			slog.Error(fmt.Sprintf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack()))
 			res, err = actool.Errorf(fmt.Sprintf("internal error in tool %s: %v (this call has failed; try different arguments or another tool)", g.Name(), r)), nil
 		}
 	}()

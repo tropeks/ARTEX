@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Request is the request side of an exchange.
@@ -48,6 +50,9 @@ type Result struct {
 	Response Response
 	Changed  bool
 	Lines    []TraceLine
+	// Tainted lists fields written by a sensitive action in this phase so
+	// downstream tampering hooks keep those fields HMAC-masked in the trace.
+	Tainted map[string]bool
 }
 
 const (
@@ -106,6 +111,9 @@ func (s *Set) Apply(phase Phase, in Input) Result {
 		}
 	}
 	res.Lines = x.lines
+	if len(x.tainted) > 0 {
+		res.Tainted = x.tainted
+	}
 	if x.changed {
 		res.Changed, res.Request, res.Response = true, x.st.req, x.st.resp
 	}
@@ -281,15 +289,10 @@ func (r *compiledRule) matchBody(st *state) bool {
 // writesConnectionHeader reports a header action whose target the message
 // lists in Connection: that header is hop-by-hop for this exchange.
 func (r *compiledRule) writesConnectionHeader(h http.Header) bool {
-	for _, v := range h.Values("Connection") {
-		for _, token := range strings.Split(v, ",") {
-			name := http.CanonicalHeaderKey(strings.TrimSpace(token))
-			if name != "" && slices.ContainsFunc(r.actions, func(a compiledAction) bool { return a.name == name }) {
-				return true
-			}
-		}
-	}
-	return false
+	connection := h.Values("Connection")
+	return slices.ContainsFunc(r.actions, func(a compiledAction) bool {
+		return a.name != "" && httpguts.HeaderValuesContainsToken(connection, a.name)
+	})
 }
 
 func (a *compiledAction) field() string {

@@ -12,13 +12,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,10 @@ import (
 
 const protocolVersion = "2025-11-25"
 const legacySSEProtocolVersion = "2024-11-05"
+
+// mcpMaxRPCBytes is the largest JSON-RPC response (JSON body or SSE data
+// payload) the client will buffer. A remote MCP server is untrusted.
+const mcpMaxRPCBytes = 8 << 20
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -76,6 +81,7 @@ type Client struct {
 	legacySSE    bool
 	messageURL   string
 	streamBody   io.ReadCloser
+	streamCtx    context.Context
 	streamCancel context.CancelFunc
 	streamDone   chan struct{}
 	legacyMu     sync.Mutex
@@ -97,6 +103,78 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// applyHeaders attaches configured headers to a request. Go's HTTP transport
+// ignores Header["Host"]; the virtual host must be set on Request.Host.
+func applyHeaders(req *http.Request, headers map[string]string) {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			req.Host = value
+			continue
+		}
+		req.Header.Set(key, value)
+	}
+}
+
+// originKey returns the scheme, host and effective port of u, in a form two
+// URLs can be compared with. Empty means u is not an absolute http(s) URL with
+// a host.
+func originKey(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	var port string
+	switch scheme {
+	case "http":
+		port = "80"
+	case "https":
+		port = "443"
+	default:
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		port = p
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
+// sameOrigin reports whether u has the same scheme, host and effective port as
+// base.
+func sameOrigin(base, u *url.URL) bool {
+	key := originKey(base)
+	return key != "" && key == originKey(u)
+}
+
+// redirectPolicy refuses a redirect that leaves the origin of the configured
+// endpoint, so a remote MCP server cannot retarget authenticated requests.
+func redirectPolicy(base *url.URL) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("mcp: stopped after 10 redirects")
+		}
+		if !sameOrigin(base, req.URL) {
+			return fmt.Errorf("mcp: refusing a redirect to another origin: %s", req.URL.Redacted())
+		}
+		return nil
+	}
+}
+
+// parseMCPURL parses and validates a configured MCP endpoint URL.
+func parseMCPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("mcp url: %w", err)
+	}
+	if originKey(u) == "" {
+		return nil, fmt.Errorf("mcp url must be an absolute http or https URL with a host: %q", raw)
+	}
+	return u, nil
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
@@ -113,10 +191,11 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	if timeoutSeconds > 0 {
 		timeout = time.Duration(timeoutSeconds) * time.Second
 	}
-	hc := &http.Client{Timeout: timeout}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	base, err := parseMCPURL(url)
+	if err != nil {
+		return nil, err
 	}
+	hc := &http.Client{Timeout: timeout, CheckRedirect: redirectPolicy(base), Transport: mcpTransport(insecure)}
 	c := &Client{
 		server:   server,
 		url:      url,
@@ -138,36 +217,54 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	base, err := parseMCPURL(sseURL)
+	if err != nil {
+		return nil, err
 	}
+	hc := &http.Client{CheckRedirect: redirectPolicy(base), Transport: mcpTransport(insecure)} // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
+	// Honor ctx during the initial GET /sse + endpoint handshake without
+	// tying the long-lived SSE stream lifetime to the handshake context.
+	stopHandshake := context.AfterFunc(ctx, cancel)
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
+		stopHandshake()
 		cancel()
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	for k, v := range cleanHeaders {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, cleanHeaders)
 	resp, err := hc.Do(req)
 	if err != nil {
+		stopHandshake()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		defer resp.Body.Close()
+		snippet := readSnippet(resp.Body)
+		resp.Body.Close()
+		stopHandshake()
 		cancel()
-		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, readSnippet(resp.Body))
+		return nil, fmt.Errorf("mcp sse http %d: %s", resp.StatusCode, snippet)
 	}
 	reader := bufio.NewReader(resp.Body)
-	endpoint, err := readSSEEndpoint(reader, sseURL)
+	endpoint, err := readSSEEndpoint(reader, base)
 	if err != nil {
 		resp.Body.Close()
+		stopHandshake()
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
+	}
+	if !stopHandshake() {
+		resp.Body.Close()
+		cancel()
+		return nil, ctx.Err()
 	}
 	c := &Client{
 		server:       server,
@@ -177,6 +274,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
+		streamCtx:    streamCtx,
 		streamCancel: cancel,
 		streamDone:   make(chan struct{}),
 		pending:      make(map[int]chan *rpcResponse),
@@ -191,9 +289,33 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	return c, nil
 }
 
-func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+// readLimitedLine reads one line, delimiter included, and refuses a line
+// longer than max. ReadString would buffer the whole line, and a legacy SSE
+// peer can withhold the newline.
+func readLimitedLine(r *bufio.Reader, max int) (string, error) {
+	if max < 0 {
+		max = 0
+	}
+	var b strings.Builder
 	for {
-		line, err := r.ReadString('\n')
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > max || b.Len() > max-len(frag) {
+			return "", fmt.Errorf("mcp sse line exceeds %d bytes", max)
+		}
+		b.Write(frag)
+		if err == nil || !errors.Is(err, bufio.ErrBufferFull) || len(frag) == 0 {
+			return b.String(), err
+		}
+	}
+}
+
+// readSSEEndpoint reads the message endpoint announced by the SSE stream. The
+// endpoint must stay on the origin of the configured SSE URL: the POSTs that
+// follow carry the operator's headers, and a remote server must not be able to
+// retarget them.
+func readSSEEndpoint(r *bufio.Reader, base *url.URL) (string, error) {
+	for {
+		line, err := readLimitedLine(r, mcpMaxRPCBytes)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
@@ -209,21 +331,24 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint URL: %w", err)
 		}
-		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
-			}
-			candidate = b.ResolveReference(u).String()
+		if u.User != nil {
+			return "", errors.New("mcp sse endpoint must not carry userinfo")
 		}
-		return candidate, nil
+		abs := u
+		if !u.IsAbs() {
+			abs = base.ResolveReference(u)
+		}
+		if !sameOrigin(base, abs) {
+			return "", fmt.Errorf("mcp sse endpoint %q is not on the configured origin", abs.Redacted())
+		}
+		return abs.String(), nil
 	}
 }
 
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLimitedLine(r, mcpMaxRPCBytes)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
@@ -352,10 +477,14 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			var b strings.Builder
 			for _, blk := range res.Content {
-				text += blk.Text
+				b.WriteString(blk.Text)
+				if b.Len() > mcpMaxRPCBytes {
+					break
+				}
 			}
+			text := b.String()
 			// Consistent with built-in/custom tools: oversized output goes through Capture —
 			// truncated at the session's MaxOutputChars (default 30000), and when
 			// ToolOutputDir is configured the full output spills to disk leaving only the
@@ -421,9 +550,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
 	}
@@ -479,9 +606,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if initialized && version != "" {
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
@@ -510,8 +635,21 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return parseSSE(resp.Body, body.ID)
 	}
+	return decodeRPC(resp.Body)
+}
+
+// decodeRPC reads one JSON-RPC response, refusing a body larger than
+// mcpMaxRPCBytes so a remote server cannot force an unbounded allocation.
+func decodeRPC(r io.Reader) (*rpcResponse, error) {
+	data, err := io.ReadAll(io.LimitReader(r, mcpMaxRPCBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("mcp: read json response: %w", err)
+	}
+	if len(data) > mcpMaxRPCBytes {
+		return nil, fmt.Errorf("mcp: json response exceeds %d bytes", mcpMaxRPCBytes)
+	}
 	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
 	return &out, nil
@@ -524,6 +662,17 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	// shared SSE reader still handles asynchronous delivery.
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
+
+	select {
+	case <-c.streamDone:
+		select {
+		case err := <-c.streamErr:
+			return nil, fmt.Errorf("mcp sse stream: %w", err)
+		default:
+			return nil, errors.New("mcp sse stream closed")
+		}
+	default:
+	}
 
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -541,15 +690,19 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 			c.pendingMu.Unlock()
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.messageURL, bytes.NewReader(data))
+	postCtx, postCancel := context.WithCancel(ctx)
+	defer postCancel()
+	if c.streamCtx != nil {
+		stopPost := context.AfterFunc(c.streamCtx, postCancel)
+		defer stopPost()
+	}
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, c.messageURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -565,7 +718,24 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	case response := <-responseCh:
 		return response, nil
 	case err := <-c.streamErr:
+		select {
+		case response := <-responseCh:
+			return response, nil
+		default:
+		}
 		return nil, fmt.Errorf("mcp sse stream: %w", err)
+	case <-c.streamDone:
+		select {
+		case response := <-responseCh:
+			return response, nil
+		default:
+		}
+		select {
+		case err := <-c.streamErr:
+			return nil, fmt.Errorf("mcp sse stream: %w", err)
+		default:
+			return nil, errors.New("mcp sse stream closed")
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -602,6 +772,9 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 		}
 		if strings.HasPrefix(line, "data:") {
 			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			if dataBuf.Len() > mcpMaxRPCBytes {
+				return nil, fmt.Errorf("mcp: sse payload exceeds %d bytes", mcpMaxRPCBytes)
+			}
 		}
 	}
 	if resp, ok := flush(); ok {
@@ -613,7 +786,10 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	return nil, fmt.Errorf("mcp: no matching response in event stream")
 }
 
+// readSnippet returns the start of an error response body, quoted: the body is
+// remote input and ends up in log lines and the health status, where a raw CR
+// or LF would let the server forge a line.
 func readSnippet(r io.Reader) string {
 	b, _ := io.ReadAll(io.LimitReader(r, 2048))
-	return strings.TrimSpace(string(b))
+	return strconv.Quote(strings.TrimSpace(string(b)))
 }
